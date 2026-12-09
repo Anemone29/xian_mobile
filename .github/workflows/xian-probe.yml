@@ -1,0 +1,76 @@
+name: Xian port feasibility - network probe
+
+on:
+  push:
+    paths:
+      - '.github/workflows/xian-probe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Runner and toolchain
+        run: |
+          uname -a
+          df -h
+          node --version
+          java -version
+          python3 --version
+          ls -d "${ANDROID_HOME:-/nonexistent}"/ndk/* 2>/dev/null || true
+      - name: REA package availability
+        continue-on-error: true
+        run: |
+          npm view rea-agents version engines dist.integrity --json --fetch-retries=0 --fetch-timeout=30000
+      - name: Official download page and bounded installer probe
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import urllib.request, urllib.parse, re, html, struct
+          pages = [
+              'https://www.thegreatmerchant.com/pub/down/down/download.gs',
+              'https://www.thegreatmerchant.com/pub/down/down/p2pdownload.gs',
+              'https://www.gersang.co.kr/dataroom/client.gs',
+              'https://pc.gersang.co.kr/dataroom/client.gs'
+          ]
+          headers = {'User-Agent':'Mozilla/5.0'}
+          candidates = set()
+          for page in pages:
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(page, headers=headers), timeout=20) as r:
+                      body = html.unescape(r.read(2000000).decode('utf-8','replace')).replace('\\/','/')
+                      print('PAGE', r.status, r.geturl())
+                  for m in re.finditer(r"""(?:https?://|//|/)[^\s"'<>(),;]+?\.(?:exe|zip|7z|rar|gsz)(?:\?[^\s"'<>(),;]*)?""", body, re.I):
+                      candidates.add(urllib.parse.urljoin(page,m.group()))
+              except Exception as e:
+                  print('PAGE_ERROR',page,str(e))
+          if not candidates:
+              print('NO_DIRECT_DOWNLOAD_URL: dynamic link resolution required')
+          valid = False
+          for url in sorted(candidates)[:8]:
+              print('CANDIDATE',url)
+              try:
+                  request = urllib.request.Request(url,headers={**headers,'Range':'bytes=0-65535'})
+                  with urllib.request.urlopen(request,timeout=20) as r:
+                      data = r.read(65536)
+                      magic = data[:4].hex()
+                      print('SAMPLE',r.status,'bytes',len(data),'magic',magic,'content-range',r.headers.get('Content-Range'))
+                      if data[:2] == b'MZ' and len(data)>=64:
+                          offset = struct.unpack_from('<I',data,60)[0]
+                          if offset+6 <= len(data) and data[offset:offset+4]==b'PE\x00\x00':
+                              print('PE_MACHINE',hex(struct.unpack_from('<H',data,offset+4)[0]))
+                          print('WINDOWS_EXECUTABLE_SAMPLE_CONFIRMED')
+                          valid = True
+                      elif data.startswith((b'PK\x03\x04',b'7z\xbc\xaf\x27\x1c',b'Rar!')):
+                          print('ARCHIVE_SAMPLE_CONFIRMED')
+                          valid = True
+              except Exception as e:
+                  print('DOWNLOAD_ERROR',str(e))
+          print('RESULT', 'BINARY_SAMPLE_FOUND' if valid else 'NO_BINARY_SAMPLE')
+          if not valid:
+              raise SystemExit(1)
+          PY
